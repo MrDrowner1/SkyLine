@@ -587,6 +587,7 @@ float4 ps(V i) : SV_Target
 	}
 
 	// Finds Present's slot in DXGI's swapchain vtable from a throwaway swapchain made with the system d3d11.dll. It can take seconds, so it runs apart.
+	// 10-bit, since Auto HDR makes shaders on an 8-bit one's device and a CreatePixelShader hook passed those to a wrapper that crashed.
 	void LookUpInner()
 	{
 		const auto d3d11 = SystemD3D11();
@@ -600,13 +601,16 @@ float4 ps(V i) : SV_Target
 			desc.BufferCount = 1;
 			desc.BufferDesc.Width = 8;
 			desc.BufferDesc.Height = 8;
-			desc.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+			desc.BufferDesc.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
 			desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
 			desc.OutputWindow = window;
 			desc.SampleDesc.Count = 1;
 			desc.Windowed = TRUE;
 			desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-			create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &desc, &chain, &dummy, nullptr, &dummyContext);
+			const auto hr = create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &desc, &chain, &dummy, nullptr, &dummyContext);
+			if (FAILED(hr)) {
+				logger::warn("[{:6.1f} s] Throwaway swapchain failed {:08X}", Status::Uptime(), static_cast<std::uint32_t>(hr));
+			}
 		}
 		if (chain) {
 			innerSlot = &(*reinterpret_cast<void***>(chain))[8];
