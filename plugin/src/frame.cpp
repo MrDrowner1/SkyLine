@@ -67,7 +67,7 @@ namespace
 	ID3D11PixelShader*        psSrgb = nullptr;    // back buffer stores sRGB-encoded values: write as is
 	ID3D11PixelShader*        psLinear = nullptr;  // _SRGB views and scRGB float: convert to linear
 	ID3D11BlendState*         blend = nullptr;
-	ID3D11BlendState*         blendLayer = nullptr;  // into a UI layer, whose alpha says how much of it covers the frame
+	ID3D11BlendState*         blendLayer = nullptr;  // into a UI layer, only as much as the layer covers the frame
 	ID3D11RasterizerState*    raster = nullptr;
 	ID3D11Texture2D*          texture = nullptr;
 	ID3D11ShaderResourceView* view = nullptr;
@@ -78,7 +78,7 @@ namespace
 	bool                      failed = false;
 	POINT                     loggedAt{ -1, -1 };
 	bool                      loggedFormat = false;
-	int                       loggedTarget = -1;  // 1 = a UI layer, 0 = the back buffer
+	int                       loggedTarget = -1;  // 0 = the back buffer, 1 = it and a UI layer, 2 = a UI layer
 	int                       targetChanges = 0;
 
 	constexpr char Shader[] = R"(
@@ -290,9 +290,9 @@ float4 ps(V i) : SV_Target
 		rt.DestBlendAlpha = D3D11_BLEND_ONE;
 		rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
 		rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+		// Into a UI layer only as much as the layer covers the frame, its alpha kept, so laid over the back buffer the status shows once.
 		D3D11_BLEND_DESC ld = bd;
-		ld.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;  // premultiplied over, so the layer covers the frame where the box does
-		ld.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+		ld.RenderTarget[0].SrcBlend = D3D11_BLEND_DEST_ALPHA;
 		D3D11_RASTERIZER_DESC rd{};
 		rd.FillMode = D3D11_FILL_SOLID;
 		rd.CullMode = D3D11_CULL_NONE;
@@ -461,7 +461,7 @@ float4 ps(V i) : SV_Target
 		return same;
 	}
 
-	// The game's UI render target, referenced, when a mod moved the UI into a layer it lays over the frame after Present (Community Shaders), else null.
+	// The game's UI render target, referenced, when a mod moved the UI into a layer it lays over the frame before or after Present (Community Shaders), else null.
 	ID3D11RenderTargetView* UiLayer(ID3D11Texture2D* a_back, const D3D11_TEXTURE2D_DESC& a_backDesc)
 	{
 		const auto data = RE::BSGraphics::Renderer::GetRendererDataSingleton();
@@ -554,41 +554,40 @@ float4 ps(V i) : SV_Target
 			ReleaseBack(back);
 			return;
 		}
-		// The status goes where the game's UI went this frame, so it is laid over the frame with the UI.
-		ID3D11RenderTargetView* rtv = a_uiLayer && !on12 ? UiLayer(back, bd) : nullptr;
-		const bool              layer = rtv != nullptr;
-		bool                    linear = false;
-		if (layer) {
+		// Into the back buffer, and into a mod's UI layer as much as that covers the frame, so the status shows once over the UI before or after Present.
+		ID3D11RenderTargetView* layerRtv = a_uiLayer && !on12 ? UiLayer(back, bd) : nullptr;
+		bool                    layerLinear = false;
+		if (layerRtv) {
 			// A UI layer holds the sRGB-encoded values the game's UI writes, whatever its format, unless the view converts.
 			D3D11_RENDER_TARGET_VIEW_DESC vd{};
-			rtv->GetDesc(&vd);
-			linear = IsSrgb(vd.Format);
-		} else {
-			DXGI_FORMAT format;
-			if (!ViewFormat(bd.Format, format, linear)) {
-				if (!loggedFormat) {
-					loggedFormat = true;
-					logger::warn("Back buffer format {} not handled, status not drawn into frames", static_cast<int>(bd.Format));
-				}
-				ReleaseBack(back);
-				return;
-			}
+			layerRtv->GetDesc(&vd);
+			layerLinear = IsSrgb(vd.Format);
+		}
+		ID3D11RenderTargetView* backRtv = nullptr;
+		bool                    backLinear = false;
+		if (DXGI_FORMAT format; ViewFormat(bd.Format, format, backLinear)) {
 			// The RTV is made per frame and released before Present, a held back buffer reference would make ResizeBuffers fail.
 			D3D11_RENDER_TARGET_VIEW_DESC rd{};
 			rd.Format = format;
 			rd.ViewDimension = bd.SampleDesc.Count > 1 ? D3D11_RTV_DIMENSION_TEXTURE2DMS : D3D11_RTV_DIMENSION_TEXTURE2D;
-			if (FAILED(device->CreateRenderTargetView(back, &rd, &rtv))) {
-				rtv = nullptr;
+			if (FAILED(device->CreateRenderTargetView(back, &rd, &backRtv))) {
+				backRtv = nullptr;
 			}
+		} else if (!loggedFormat) {
+			loggedFormat = true;
+			logger::warn("Back buffer format {} not handled, status not drawn into it", static_cast<int>(bd.Format));
 		}
-		if (rtv) {
-			if (static_cast<int>(layer) != loggedTarget && targetChanges < 20) {
-				loggedTarget = layer;
+		if (backRtv || layerRtv) {
+			const int target = !layerRtv ? 0 : backRtv ? 1 : 2;
+			if (target != loggedTarget && targetChanges < 20) {
+				loggedTarget = target;
 				if (++targetChanges == 20) {
 					logger::info("[{:6.1f} s] Status target changed 20 times, not logged from here", Status::Uptime());
 				} else {
-					logger::info("[{:6.1f} s] Status drawn into {}", Status::Uptime(),
-						layer ? "the game's UI layer, which a mod lays over the frame after Present" : "the back buffer");
+					constexpr const char* targets[] = { "the back buffer",
+						"the back buffer and the game's UI layer, which a mod lays over the frame",
+						"the game's UI layer, which a mod lays over the frame" };
+					logger::info("[{:6.1f} s] Status drawn into {}", Status::Uptime(), targets[target]);
 				}
 			}
 			if (at.x != loggedAt.x || at.y != loggedAt.y) {
@@ -606,17 +605,26 @@ float4 ps(V i) : SV_Target
 			context->HSSetShader(nullptr, nullptr, 0);
 			context->DSSetShader(nullptr, nullptr, 0);
 			context->GSSetShader(nullptr, nullptr, 0);
-			context->PSSetShader(linear ? psLinear : psSrgb, nullptr, 0);
 			context->PSSetShaderResources(0, 1, &view);
 			context->RSSetState(raster);
 			context->RSSetViewports(1, &vp);
-			context->OMSetBlendState(layer ? blendLayer : blend, nullptr, 0xFFFFFFFF);
 			context->OMSetDepthStencilState(nullptr, 0);
-			context->OMSetRenderTargets(1, &rtv, nullptr);
-			context->Draw(4, 0);
+			const auto drawInto = [&](ID3D11RenderTargetView* a_rtv, ID3D11BlendState* a_blend, bool a_linear) {
+				context->PSSetShader(a_linear ? psLinear : psSrgb, nullptr, 0);
+				context->OMSetBlendState(a_blend, nullptr, 0xFFFFFFFF);
+				context->OMSetRenderTargets(1, &a_rtv, nullptr);
+				context->Draw(4, 0);
+			};
+			if (backRtv) {
+				drawInto(backRtv, blend, backLinear);
+			}
+			if (layerRtv) {
+				drawInto(layerRtv, blendLayer, layerLinear);
+			}
 			game.Restore();
-			rtv->Release();
 		}
+		SafeRelease(layerRtv);
+		SafeRelease(backRtv);
 		ReleaseBack(back);
 	}
 
