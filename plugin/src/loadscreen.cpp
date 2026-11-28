@@ -228,8 +228,9 @@ namespace
 		return found;
 	}
 
-	// Replaces a call that queues a reference: stores the reference and the cell (rcx), then makes the call.
-	// push rax, mov rax lastRef, mov [rax] ref, mov rax lastCell, mov [rax] rcx, pop rax, call [callee], jmp back
+	// Redirects a call that queues a reference to a stub that stores the reference and the cell (rcx), then jumps to the callee.
+	// The site stays a call and the stub returns through the callee, so a plugin that hooks the same call later and calls the stub as the original function gets back to its own code.
+	// push rax, mov rax lastRef, mov [rax] ref, mov rax lastCell, mov [rax] rcx, pop rax, jmp [callee]
 	void HookRefCall(REL::RelocationID a_caller, REL::RelocationID a_callee, std::uint8_t a_storeModrm, std::string_view a_name)
 	{
 		const auto at = FindCall(a_caller, a_callee);
@@ -240,8 +241,8 @@ namespace
 		const auto callee = REL::Relocation<std::uintptr_t>(a_callee).address();
 		Code       c;
 		c({ 0x50, 0x48, 0xB8 }).Q(&lastRef)({ 0x48, 0x89, a_storeModrm, 0x48, 0xB8 }).Q(&lastCell)({ 0x48, 0x89, 0x08, 0x58 });
-		c({ 0xFF, 0x15, 0x02, 0x00, 0x00, 0x00, 0xEB, 0x08 }).Q(callee).JumpTo(at + 5);
-		Branch(at, 5, Place(c));
+		c.JumpTo(callee);
+		static_cast<void>(SKSE::GetTrampoline().write_call<5>(at, Place(c)));
 	}
 
 	void Copy(char* a_to, std::size_t a_size, const char* a_from)
