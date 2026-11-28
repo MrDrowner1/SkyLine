@@ -67,6 +67,7 @@ namespace
 	ID3D11PixelShader*        psSrgb = nullptr;    // back buffer stores sRGB-encoded values: write as is
 	ID3D11PixelShader*        psLinear = nullptr;  // _SRGB views and scRGB float: convert to linear
 	ID3D11BlendState*         blend = nullptr;
+	ID3D11BlendState*         blendLayer = nullptr;  // into a UI layer, whose alpha says how much of it covers the frame
 	ID3D11RasterizerState*    raster = nullptr;
 	ID3D11Texture2D*          texture = nullptr;
 	ID3D11ShaderResourceView* view = nullptr;
@@ -77,6 +78,8 @@ namespace
 	bool                      failed = false;
 	POINT                     loggedAt{ -1, -1 };
 	bool                      loggedFormat = false;
+	int                       loggedTarget = -1;  // 1 = a UI layer, 0 = the back buffer
+	int                       targetChanges = 0;
 
 	constexpr char Shader[] = R"(
 struct V { float4 pos : SV_Position; float2 uv : TEXCOORD; };
@@ -127,6 +130,7 @@ float4 ps(V i) : SV_Target
 		SafeRelease(view);
 		SafeRelease(texture);
 		SafeRelease(raster);
+		SafeRelease(blendLayer);
 		SafeRelease(blend);
 		SafeRelease(psLinear);
 		SafeRelease(psSrgb);
@@ -286,11 +290,15 @@ float4 ps(V i) : SV_Target
 		rt.DestBlendAlpha = D3D11_BLEND_ONE;
 		rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
 		rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+		D3D11_BLEND_DESC ld = bd;
+		ld.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;  // premultiplied over, so the layer covers the frame where the box does
+		ld.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
 		D3D11_RASTERIZER_DESC rd{};
 		rd.FillMode = D3D11_FILL_SOLID;
 		rd.CullMode = D3D11_CULL_NONE;
 		rd.DepthClipEnable = TRUE;
-		ok = ok && SUCCEEDED(device->CreateBlendState(&bd, &blend)) && SUCCEEDED(device->CreateRasterizerState(&rd, &raster));
+		ok = ok && SUCCEEDED(device->CreateBlendState(&bd, &blend)) && SUCCEEDED(device->CreateBlendState(&ld, &blendLayer)) &&
+		     SUCCEEDED(device->CreateRasterizerState(&rd, &raster));
 		if (!ok) {
 			logger::error("Shader setup failed, status not drawn into frames");
 		} else {
@@ -441,7 +449,59 @@ float4 ps(V i) : SV_Target
 		SafeRelease(a_back);
 	}
 
-	void Draw(IDXGISwapChain* a_swapChain)
+	bool SameObject(IUnknown* a_a, IUnknown* a_b)
+	{
+		IUnknown* a = nullptr;
+		IUnknown* b = nullptr;
+		a_a->QueryInterface(__uuidof(IUnknown), reinterpret_cast<void**>(&a));
+		a_b->QueryInterface(__uuidof(IUnknown), reinterpret_cast<void**>(&b));
+		const bool same = a && a == b;
+		SafeRelease(a);
+		SafeRelease(b);
+		return same;
+	}
+
+	// The game's UI render target, referenced, when a mod moved the UI into a layer it lays over the frame after Present (Community Shaders), else null.
+	ID3D11RenderTargetView* UiLayer(ID3D11Texture2D* a_back, const D3D11_TEXTURE2D_DESC& a_backDesc)
+	{
+		const auto data = RE::BSGraphics::Renderer::GetRendererDataSingleton();
+		auto* const rtv = data ? reinterpret_cast<ID3D11RenderTargetView*>(data->renderTargets[RE::RENDER_TARGETS::kFRAMEBUFFER].RTV) : nullptr;
+		if (!rtv) {
+			return nullptr;
+		}
+		ID3D11Resource*  resource = nullptr;
+		ID3D11Device*    owner = nullptr;
+		ID3D11Texture2D* layer = nullptr;
+		rtv->GetResource(&resource);
+		rtv->GetDevice(&owner);
+		D3D11_RENDER_TARGET_VIEW_DESC vd{};
+		rtv->GetDesc(&vd);
+		bool use = resource && owner && !SameObject(resource, a_back) && SameObject(owner, device) &&
+		           vd.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D &&
+		           SUCCEEDED(resource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&layer)));
+		if (use) {
+			D3D11_TEXTURE2D_DESC ld{};
+			layer->GetDesc(&ld);
+			use = ld.Width == a_backDesc.Width && ld.Height == a_backDesc.Height && ld.SampleDesc.Count == 1;
+		}
+		SafeRelease(layer);
+		SafeRelease(owner);
+		SafeRelease(resource);
+		if (!use) {
+			return nullptr;
+		}
+		rtv->AddRef();
+		return rtv;
+	}
+
+	bool IsSrgb(DXGI_FORMAT a_format)
+	{
+		return a_format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB || a_format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB ||
+		       a_format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+	}
+
+	// a_uiLayer: the status may go into the game's UI layer, at the game's Present only.
+	void Draw(IDXGISwapChain* a_swapChain, bool a_uiLayer)
 	{
 		if (failed) {
 			return;
@@ -489,24 +549,48 @@ float4 ps(V i) : SV_Target
 		}
 		D3D11_TEXTURE2D_DESC bd{};
 		back->GetDesc(&bd);
-		DXGI_FORMAT format;
-		bool        linear;
-		if (!ViewFormat(bd.Format, format, linear)) {
-			if (!loggedFormat) {
-				loggedFormat = true;
-				logger::warn("Back buffer format {} not handled, status not drawn into frames", static_cast<int>(bd.Format));
-			}
+		const auto at = Frame::Place({ static_cast<LONG>(bd.Width), static_cast<LONG>(bd.Height) }, { width, height }, spot);
+		if (at.x < 0 || at.y < 0 || at.x + width > static_cast<int>(bd.Width) || at.y + height > static_cast<int>(bd.Height)) {
 			ReleaseBack(back);
 			return;
 		}
-		// The RTV is made per frame and released before Present, a held back buffer reference would make ResizeBuffers fail.
-		D3D11_RENDER_TARGET_VIEW_DESC rd{};
-		rd.Format = format;
-		rd.ViewDimension = bd.SampleDesc.Count > 1 ? D3D11_RTV_DIMENSION_TEXTURE2DMS : D3D11_RTV_DIMENSION_TEXTURE2D;
-		ID3D11RenderTargetView* rtv = nullptr;
-		const auto at = Frame::Place({ static_cast<LONG>(bd.Width), static_cast<LONG>(bd.Height) }, { width, height }, spot);
-		if (at.x >= 0 && at.y >= 0 && at.x + width <= static_cast<int>(bd.Width) && at.y + height <= static_cast<int>(bd.Height) &&
-			SUCCEEDED(device->CreateRenderTargetView(back, &rd, &rtv))) {
+		// The status goes where the game's UI went this frame, so it is laid over the frame with the UI.
+		ID3D11RenderTargetView* rtv = a_uiLayer && !on12 ? UiLayer(back, bd) : nullptr;
+		const bool              layer = rtv != nullptr;
+		bool                    linear = false;
+		if (layer) {
+			// A UI layer holds the sRGB-encoded values the game's UI writes, whatever its format, unless the view converts.
+			D3D11_RENDER_TARGET_VIEW_DESC vd{};
+			rtv->GetDesc(&vd);
+			linear = IsSrgb(vd.Format);
+		} else {
+			DXGI_FORMAT format;
+			if (!ViewFormat(bd.Format, format, linear)) {
+				if (!loggedFormat) {
+					loggedFormat = true;
+					logger::warn("Back buffer format {} not handled, status not drawn into frames", static_cast<int>(bd.Format));
+				}
+				ReleaseBack(back);
+				return;
+			}
+			// The RTV is made per frame and released before Present, a held back buffer reference would make ResizeBuffers fail.
+			D3D11_RENDER_TARGET_VIEW_DESC rd{};
+			rd.Format = format;
+			rd.ViewDimension = bd.SampleDesc.Count > 1 ? D3D11_RTV_DIMENSION_TEXTURE2DMS : D3D11_RTV_DIMENSION_TEXTURE2D;
+			if (FAILED(device->CreateRenderTargetView(back, &rd, &rtv))) {
+				rtv = nullptr;
+			}
+		}
+		if (rtv) {
+			if (static_cast<int>(layer) != loggedTarget && targetChanges < 20) {
+				loggedTarget = layer;
+				if (++targetChanges == 20) {
+					logger::info("[{:6.1f} s] Status target changed 20 times, not logged from here", Status::Uptime());
+				} else {
+					logger::info("[{:6.1f} s] Status drawn into {}", Status::Uptime(),
+						layer ? "the game's UI layer, which a mod lays over the frame after Present" : "the back buffer");
+				}
+			}
 			if (at.x != loggedAt.x || at.y != loggedAt.y) {
 				loggedAt = at;
 				logger::info("[{:6.1f} s] Status drawn into frames at {},{} ({}x{} in {}x{})", Status::Uptime(), at.x, at.y, width,
@@ -526,7 +610,7 @@ float4 ps(V i) : SV_Target
 			context->PSSetShaderResources(0, 1, &view);
 			context->RSSetState(raster);
 			context->RSSetViewports(1, &vp);
-			context->OMSetBlendState(blend, nullptr, 0xFFFFFFFF);
+			context->OMSetBlendState(layer ? blendLayer : blend, nullptr, 0xFFFFFFFF);
 			context->OMSetDepthStencilState(nullptr, 0);
 			context->OMSetRenderTargets(1, &rtv, nullptr);
 			context->Draw(4, 0);
@@ -569,7 +653,7 @@ float4 ps(V i) : SV_Target
 					logger::warn("[{:6.1f} s] The last queue submitted to before Present changed, drawing may be out of order", Status::Uptime());
 				}
 				if (Showing()) {
-					Draw(a_swapChain);
+					Draw(a_swapChain, false);
 				}
 			}
 		}
@@ -679,7 +763,7 @@ float4 ps(V i) : SV_Target
 				InstallInner();
 			}
 			if (route == Route::Game && Showing()) {
-				Draw(a_swapChain);
+				Draw(a_swapChain, true);
 			}
 			return route == Route::Inner;
 		}
