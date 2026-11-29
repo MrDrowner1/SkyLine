@@ -568,14 +568,14 @@ namespace
 	std::filesystem::path IniPath()
 	{
 		auto ini = DllPath();
-		return ini.empty() ? ini : ini.replace_extension(L".ini");
+		return ini.empty() ? ini : ini.replace_filename(L"SkyLine.ini");
 	}
 
 	// SkyLine_Custom.ini next to SkyLine.ini, each key set there overrides the main ini.
 	std::filesystem::path CustomIniPath()
 	{
 		auto ini = DllPath();
-		return ini.empty() ? ini : ini.replace_filename(ini.stem().wstring() + L"_Custom.ini");
+		return ini.empty() ? ini : ini.replace_filename(L"SkyLine_Custom.ini");
 	}
 
 	int IniInt(const wchar_t* a_key, int a_default)
@@ -835,6 +835,12 @@ extern "C" DLLEXPORT bool SKSEPlugin_Load(const SKSE::LoadInterface* a_skse)
 
 	const auto game = REL::Module::get().version();
 	logger::info("[{:6.1f} s] {} {} (game {})", Status::Uptime(), Version::PROJECT, Version::NAME, game.string());
+	if (const auto dll = DllPath(); !dll.empty() && _wcsicmp(dll.filename().c_str(), L"SkyLine.dll") != 0) {
+		std::error_code ec;
+		if (std::filesystem::exists(std::filesystem::path(dll).replace_filename(L"SkyLine.dll"), ec)) {
+			logger::warn("An old SkyLine.dll is next to this one and loads too, delete it");
+		}
+	}
 	const auto settings = LoadSettings();
 	if (!settings.enabled) {
 		logger::info("bEnabled=0 in the ini, nothing to do");
