@@ -26,15 +26,34 @@ namespace
 	// Startup, or after it while a loading screen is shown, so the bar is gone from the first frame after it closes.
 	bool Showing() { return !loadMode || (loadShown && LoadScreen::Active()); }
 
-	// A swapchain wrapper whose buffer 0 isn't the swapchain's size (an upscaler's render-size input) never shows what is drawn there.
-	// Then the status goes in at DXGI's own Present, into the image the wrapper presents.
+	// A swapchain wrapper whose buffer 0 isn't the swapchain's size (an upscaler's render-size input) either exposes a native-resolution
+	// overlay layer (Theo's Render Pipeline's SolFG_GetStartupOverlayBridge) or requires drawing at DXGI's own Present.
 	enum class Route
 	{
-		Unknown,  // not checked yet
-		Game,     // the game's back buffer, as usual
-		Waiting,  // DXGI's Present slot being looked up
-		Inner,    // DXGI's Present hooked
+		Unknown,         // not checked yet
+		Game,            // the game's back buffer, as usual
+		StartupOverlay,  // upscaler's native-resolution D3D11 foreground overlay layer
+		Waiting,         // DXGI's Present slot being looked up
+		Inner,           // DXGI's Present hooked
 	};
+	struct StartupOverlayFrame
+	{
+		std::uint32_t structSize{ sizeof(StartupOverlayFrame) };
+		std::uint32_t width{ 0 };
+		std::uint32_t height{ 0 };
+		std::uint64_t frameId{ 0 };
+	};
+	struct StartupOverlayBridge
+	{
+		std::uint32_t structSize;
+		std::uint32_t version;
+		std::int32_t(__cdecl* query)(StartupOverlayFrame*);
+		std::int32_t(__cdecl* begin)(StartupOverlayFrame*);
+		void(__cdecl* end)();
+	};
+	using GetStartupOverlayBridge_t = const StartupOverlayBridge*(__cdecl*)(std::uint32_t);
+	const StartupOverlayBridge* startupBridge = nullptr;  // render thread only
+	int                         startupBridgeMisses = 0;  // render thread only
 	Route                  route = Route::Unknown;  // render thread only
 	std::atomic<void**>    innerSlot = nullptr;     // set by the lookup thread
 	std::atomic<bool>      innerLookupDone = false;
@@ -67,7 +86,8 @@ namespace
 	ID3D11PixelShader*        psSrgb = nullptr;    // back buffer stores sRGB-encoded values: write as is
 	ID3D11PixelShader*        psLinear = nullptr;  // _SRGB views and scRGB float: convert to linear
 	ID3D11BlendState*         blend = nullptr;
-	ID3D11BlendState*         blendLayer = nullptr;  // into a UI layer, only as much as the layer covers the frame
+	ID3D11BlendState*         blendLayer = nullptr;    // into a UI layer, only as much as the layer covers the frame
+	ID3D11BlendState*         blendOverlay = nullptr;  // into a transparent native overlay layer, premultiplied source-over with coverage alpha
 	ID3D11RasterizerState*    raster = nullptr;
 	ID3D11Texture2D*          texture = nullptr;
 	ID3D11ShaderResourceView* view = nullptr;
@@ -78,7 +98,7 @@ namespace
 	bool                      failed = false;
 	POINT                     loggedAt{ -1, -1 };
 	bool                      loggedFormat = false;
-	int                       loggedTarget = -1;  // 0 = the back buffer, 1 = it and a UI layer, 2 = a UI layer
+	int                       loggedTarget = -1;  // 0 = the back buffer, 1 = it and a UI layer, 2 = a UI layer, 3 = an upscaler's overlay layer
 	int                       targetChanges = 0;
 
 	constexpr char Shader[] = R"(
@@ -130,6 +150,7 @@ float4 ps(V i) : SV_Target
 		SafeRelease(view);
 		SafeRelease(texture);
 		SafeRelease(raster);
+		SafeRelease(blendOverlay);
 		SafeRelease(blendLayer);
 		SafeRelease(blend);
 		SafeRelease(psLinear);
@@ -293,12 +314,16 @@ float4 ps(V i) : SV_Target
 		// Into a UI layer only as much as the layer covers the frame, its alpha kept, so laid over the back buffer the status shows once.
 		D3D11_BLEND_DESC ld = bd;
 		ld.RenderTarget[0].SrcBlend = D3D11_BLEND_DEST_ALPHA;
+		// Into a transparent native-resolution foreground layer: premultiplied source-over with coverage alpha.
+		D3D11_BLEND_DESC od = bd;
+		od.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+		od.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
 		D3D11_RASTERIZER_DESC rd{};
 		rd.FillMode = D3D11_FILL_SOLID;
 		rd.CullMode = D3D11_CULL_NONE;
 		rd.DepthClipEnable = TRUE;
 		ok = ok && SUCCEEDED(device->CreateBlendState(&bd, &blend)) && SUCCEEDED(device->CreateBlendState(&ld, &blendLayer)) &&
-		     SUCCEEDED(device->CreateRasterizerState(&rd, &raster));
+		     SUCCEEDED(device->CreateBlendState(&od, &blendOverlay)) && SUCCEEDED(device->CreateRasterizerState(&rd, &raster));
 		if (!ok) {
 			logger::error("Shader setup failed, status not drawn into frames");
 		} else {
@@ -500,18 +525,8 @@ float4 ps(V i) : SV_Target
 		       a_format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
 	}
 
-	// a_uiLayer: the status may go into the game's UI layer, at the game's Present only.
-	void Draw(IDXGISwapChain* a_swapChain, bool a_uiLayer)
+	void UpdateTexture()
 	{
-		if (failed) {
-			return;
-		}
-		if (!device && !Init(a_swapChain)) {
-			failed = !waitingForQueue;
-			ReleaseAll();
-			return;
-		}
-
 		// New pixels: rebuild the texture (never wait on the overlay thread).
 		if (std::unique_lock l{ pending, std::try_to_lock }; l && pendingWidth && pendingVersion != textureVersion) {
 			D3D11_TEXTURE2D_DESC td{};
@@ -539,6 +554,120 @@ float4 ps(V i) : SV_Target
 			}
 			textureVersion = pendingVersion;
 		}
+	}
+
+	struct BlitTarget
+	{
+		ID3D11RenderTargetView* rtv;
+		ID3D11BlendState*       blendState;
+		bool                    linear;
+	};
+
+	void Blit(POINT a_at, UINT a_frameWidth, UINT a_frameHeight, int a_target, const BlitTarget& a_first,
+		const BlitTarget& a_second = {})
+	{
+		if (a_target != loggedTarget && targetChanges < 20) {
+			loggedTarget = a_target;
+			if (++targetChanges == 20) {
+				logger::info("[{:6.1f} s] Status target changed 20 times, not logged from here", Status::Uptime());
+			} else {
+				constexpr const char* targets[] = { "the back buffer",
+					"the back buffer and the game's UI layer, which a mod lays over the frame",
+					"the game's UI layer, which a mod lays over the frame",
+					"the upscaler's native overlay layer" };
+				logger::info("[{:6.1f} s] Status drawn into {}", Status::Uptime(), targets[a_target]);
+			}
+		}
+		if (a_at.x != loggedAt.x || a_at.y != loggedAt.y) {
+			loggedAt = a_at;
+			logger::info("[{:6.1f} s] Status drawn into frames at {},{} ({}x{} in {}x{})", Status::Uptime(), a_at.x, a_at.y, width,
+				height, a_frameWidth, a_frameHeight);
+		}
+		SavedState game;
+		game.Save();
+		const D3D11_VIEWPORT vp{ static_cast<float>(a_at.x), static_cast<float>(a_at.y), static_cast<float>(width),
+			static_cast<float>(height), 0.0f, 1.0f };
+		context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+		context->IASetInputLayout(nullptr);
+		context->VSSetShader(vs, nullptr, 0);
+		context->HSSetShader(nullptr, nullptr, 0);
+		context->DSSetShader(nullptr, nullptr, 0);
+		context->GSSetShader(nullptr, nullptr, 0);
+		context->PSSetShaderResources(0, 1, &view);
+		context->RSSetState(raster);
+		context->RSSetViewports(1, &vp);
+		context->OMSetDepthStencilState(nullptr, 0);
+		const auto drawInto = [&](const BlitTarget& a_dst) {
+			if (!a_dst.rtv) {
+				return;
+			}
+			context->PSSetShader(a_dst.linear ? psLinear : psSrgb, nullptr, 0);
+			context->OMSetBlendState(a_dst.blendState, nullptr, 0xFFFFFFFF);
+			context->OMSetRenderTargets(1, &a_dst.rtv, nullptr);
+			context->Draw(4, 0);
+		};
+		drawInto(a_first);
+		drawInto(a_second);
+		game.Restore();
+	}
+
+	// Draws into an upscaler's native-resolution transparent D3D11 foreground overlay layer (composed after reconstruction).
+	bool DrawStartupOverlay(IDXGISwapChain* a_swapChain)
+	{
+		if (failed || !startupBridge) {
+			return false;
+		}
+		if (!device && !Init(a_swapChain)) {
+			failed = true;
+			ReleaseAll();
+			return false;
+		}
+		UpdateTexture();
+		if (!view) {
+			return true;
+		}
+		StartupOverlayFrame frame{};
+		if (!startupBridge->begin(&frame)) {
+			return false;
+		}
+		ID3D11RenderTargetView* overlayRtv = nullptr;
+		context->OMGetRenderTargets(1, &overlayRtv, nullptr);
+		if (overlayRtv) {
+			ID3D11Resource*  resource = nullptr;
+			ID3D11Texture2D* tex = nullptr;
+			overlayRtv->GetResource(&resource);
+			if (resource && SUCCEEDED(resource->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&tex)))) {
+				D3D11_TEXTURE2D_DESC td{};
+				tex->GetDesc(&td);
+				D3D11_RENDER_TARGET_VIEW_DESC vd{};
+				overlayRtv->GetDesc(&vd);
+				const bool linear = IsSrgb(vd.Format) || vd.Format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+				const auto at = Frame::Place({ static_cast<LONG>(td.Width), static_cast<LONG>(td.Height) }, { width, height }, spot);
+				if (at.x >= 0 && at.y >= 0 && at.x + width <= static_cast<int>(td.Width) && at.y + height <= static_cast<int>(td.Height)) {
+					Blit(at, td.Width, td.Height, 3, { overlayRtv, blendOverlay, linear });
+				}
+			}
+			SafeRelease(tex);
+			SafeRelease(resource);
+			SafeRelease(overlayRtv);
+		}
+		startupBridge->end();
+		return true;
+	}
+
+	// a_uiLayer: the status may go into the game's UI layer, at the game's Present only.
+	void Draw(IDXGISwapChain* a_swapChain, bool a_uiLayer)
+	{
+		if (failed) {
+			return;
+		}
+		if (!device && !Init(a_swapChain)) {
+			failed = !waitingForQueue;
+			ReleaseAll();
+			return;
+		}
+
+		UpdateTexture();
 		if (!view) {
 			return;
 		}
@@ -579,49 +708,7 @@ float4 ps(V i) : SV_Target
 		}
 		if (backRtv || layerRtv) {
 			const int target = !layerRtv ? 0 : backRtv ? 1 : 2;
-			if (target != loggedTarget && targetChanges < 20) {
-				loggedTarget = target;
-				if (++targetChanges == 20) {
-					logger::info("[{:6.1f} s] Status target changed 20 times, not logged from here", Status::Uptime());
-				} else {
-					constexpr const char* targets[] = { "the back buffer",
-						"the back buffer and the game's UI layer, which a mod lays over the frame",
-						"the game's UI layer, which a mod lays over the frame" };
-					logger::info("[{:6.1f} s] Status drawn into {}", Status::Uptime(), targets[target]);
-				}
-			}
-			if (at.x != loggedAt.x || at.y != loggedAt.y) {
-				loggedAt = at;
-				logger::info("[{:6.1f} s] Status drawn into frames at {},{} ({}x{} in {}x{})", Status::Uptime(), at.x, at.y, width,
-					height, bd.Width, bd.Height);
-			}
-			SavedState game;
-			game.Save();
-			const D3D11_VIEWPORT vp{ static_cast<float>(at.x), static_cast<float>(at.y), static_cast<float>(width),
-				static_cast<float>(height), 0.0f, 1.0f };
-			context->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-			context->IASetInputLayout(nullptr);
-			context->VSSetShader(vs, nullptr, 0);
-			context->HSSetShader(nullptr, nullptr, 0);
-			context->DSSetShader(nullptr, nullptr, 0);
-			context->GSSetShader(nullptr, nullptr, 0);
-			context->PSSetShaderResources(0, 1, &view);
-			context->RSSetState(raster);
-			context->RSSetViewports(1, &vp);
-			context->OMSetDepthStencilState(nullptr, 0);
-			const auto drawInto = [&](ID3D11RenderTargetView* a_rtv, ID3D11BlendState* a_blend, bool a_linear) {
-				context->PSSetShader(a_linear ? psLinear : psSrgb, nullptr, 0);
-				context->OMSetBlendState(a_blend, nullptr, 0xFFFFFFFF);
-				context->OMSetRenderTargets(1, &a_rtv, nullptr);
-				context->Draw(4, 0);
-			};
-			if (backRtv) {
-				drawInto(backRtv, blend, backLinear);
-			}
-			if (layerRtv) {
-				drawInto(layerRtv, blendLayer, layerLinear);
-			}
-			game.Restore();
+			Blit(at, bd.Width, bd.Height, target, { backRtv, blend, backLinear }, { layerRtv, blendLayer, layerLinear });
 		}
 		SafeRelease(layerRtv);
 		SafeRelease(backRtv);
@@ -716,6 +803,18 @@ float4 ps(V i) : SV_Target
 		innerLookupDone = true;
 	}
 
+	const StartupOverlayBridge* FindStartupBridge()
+	{
+		const auto mod = GetModuleHandleW(L"TheosRenderPipeline.dll");
+		const auto get = mod ? reinterpret_cast<GetStartupOverlayBridge_t>(GetProcAddress(mod, "SolFG_GetStartupOverlayBridge")) : nullptr;
+		const auto* bridge = get ? get(1) : nullptr;
+		if (bridge && bridge->structSize >= sizeof(StartupOverlayBridge) && bridge->version == 1 &&
+			bridge->begin && bridge->end) {
+			return bridge;
+		}
+		return nullptr;
+	}
+
 	// Compares buffer 0 with the swapchain's own size, once, on the game's thread.
 	void CheckRoute(IDXGISwapChain* a_swapChain)
 	{
@@ -730,6 +829,13 @@ float4 ps(V i) : SV_Target
 		back->GetDesc(&bd);
 		back->Release();
 		if (bd.Width == desc.BufferDesc.Width && bd.Height == desc.BufferDesc.Height) {
+			return;
+		}
+		if (const auto* bridge = FindStartupBridge()) {
+			startupBridge = bridge;
+			route = Route::StartupOverlay;
+			logger::info("[{:6.1f} s] Back buffer {}x{} isn't the swapchain's {}x{}, drawing through the upscaler's native overlay layer",
+				Status::Uptime(), bd.Width, bd.Height, desc.BufferDesc.Width, desc.BufferDesc.Height);
 			return;
 		}
 		logger::info("[{:6.1f} s] Back buffer {}x{} isn't the swapchain's {}x{}, a wrapper presents another image, looking up DXGI's Present",
@@ -769,6 +875,18 @@ float4 ps(V i) : SV_Target
 			}
 			if (route == Route::Waiting && innerLookupDone) {
 				InstallInner();
+			}
+			if (route == Route::StartupOverlay && Showing()) {
+				if (DrawStartupOverlay(a_swapChain)) {
+					startupBridgeMisses = 0;
+				} else if (++startupBridgeMisses >= 5) {
+					logger::info("[{:6.1f} s] Upscaler startup overlay unavailable for 5 frames, looking up DXGI's Present", Status::Uptime());
+					route = Route::Waiting;
+					ReleaseAll();
+					failed = false;
+					textureVersion = 0;
+					std::thread(LookUpInner).detach();
+				}
 			}
 			if (route == Route::Game && Showing()) {
 				Draw(a_swapChain, true);
