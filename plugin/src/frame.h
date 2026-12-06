@@ -9,6 +9,15 @@ namespace Frame
 	// Seconds since start of the last frame the game presented (0 = none yet).
 	double LastPresent();
 
+	// How many frames the game has presented through the hook.
+	std::uint32_t Presents();
+
+	// True when the status drawn into frames reaches the screen, false until the route is known or when a wrapper presents another image.
+	bool FramesShowStatus();
+
+	// The system d3d11.dll, loaded by path since the one loaded under that name can be a proxy in the game folder.
+	HMODULE SystemD3D11();
+
 	// Where the box goes: per axis anchor 0 start, 1 centre, 2 end, margin px from that edge, then moved by offset px.
 	struct Spot
 	{

@@ -89,6 +89,12 @@ namespace Status
 	inline std::atomic<double> dataLoadedSentAt{ 0 };
 	// Records a_at as the start of the kDataLoaded handlers once, a_where says how it was seen.
 	void DataLoadedSent(double a_at, std::string_view a_where);
+	// The game's D3D11CreateDeviceAndSwapChain returned, or it couldn't be watched.
+	inline std::atomic<bool>   gameDevice{ false };
+	// The layer over the game window shows the status while the frames can't, the Present hook draws nothing then.
+	inline std::atomic<bool>   layerHoldsStatus{ false };
+	// Set once the overlay thread made the layer's devices or found it can't, the game's device call waits for it.
+	inline HANDLE              layerPrepared = CreateEventW(nullptr, TRUE, FALSE, nullptr);
 	inline std::atomic<bool>   mainMenu{ false };
 	inline std::atomic<bool>   done{ false };
 

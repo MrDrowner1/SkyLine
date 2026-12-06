@@ -1,5 +1,6 @@
 #include "overlay.h"
 #include "frame.h"
+#include "layer.h"
 #include "loadscreen.h"
 #include "sampler.h"
 #include "state.h"
@@ -37,6 +38,10 @@ namespace
 	bool              closing = false;
 	double            readyAt = 0;
 	double            windowAt = 0;  // when the game window appeared, the splash bar ends there and the game bar starts
+	bool              layerShown = false;  // the status is also in the layer over the game window (layer.cpp)
+	bool              layerWaiting = false;  // the layer was refused until the game's device is made
+	double            layerUntil = 0;      // once frames start, kept until this time and frame count
+	std::uint32_t     layerUntilFrame = 0;
 
 	// A bar split into stages that end at set points on the bar, never moving back.
 	template <int N>
@@ -1133,13 +1138,12 @@ namespace
 		TerminateProcess(GetCurrentProcess(), 0);
 	}
 
-	// Premultiplied pixels for the Present hook.
-	void PublishFrame()
+	// The box as premultiplied pixels, as drawn into frames and into the layer over the game window.
+	std::vector<std::uint32_t> FramePixels(SIZE size)
 	{
-		const auto size = BoxSize();
-		auto       out = TextPixels(size, false);
+		auto out = TextPixels(size, false);
 		if (out.empty()) {
-			return;
+			return out;
 		}
 		const RECT rc{ 0, 0, size.cx, size.cy };
 		// Opaque, so the track stays visible over dark loading screens.
@@ -1153,7 +1157,34 @@ namespace
 		};
 		put(BarTrack(rc, false), opaque(Track));
 		put(BarFill(rc, false), opaque(settings.barColor));
-		Frame::Publish(std::move(out), size.cx, size.cy, Where());
+		return out;
+	}
+
+	// Pixels for the Present hook.
+	void PublishFrame()
+	{
+		const auto size = BoxSize();
+		if (auto out = FramePixels(size); !out.empty()) {
+			Frame::Publish(std::move(out), size.cx, size.cy, Where());
+		}
+	}
+
+	// The status also goes into the layer over the game window, where the child window is
+	void ShowLayer()
+	{
+		RECT area{};
+		GetClientRect(game, &area);
+		const auto size = BoxSize();
+		const auto at = Frame::Place({ area.right - area.left, area.bottom - area.top }, size, Where());
+		const auto out = FramePixels(size);
+		layerShown = !out.empty() && Layer::Show(game, out, size, { area.left + at.x, area.top + at.y });
+	}
+
+	void CloseLayer()
+	{
+		Layer::Close();
+		layerShown = false;
+		Status::layerHoldsStatus = false;
 	}
 
 	// What made a window that can't be the game window, e.g. another plugin's splash, "" when it can be.
@@ -1419,6 +1450,7 @@ namespace
 			}
 		} else if (Status::Uptime() - readyAt > settings.lingerSeconds) {
 			DestroySplash();
+			CloseLayer();
 			if (window) {
 				DestroyWindow(window);
 				window = nullptr;
@@ -1486,9 +1518,14 @@ namespace
 				}
 
 				CreateOverlay(game);
+				if (window) {
+					ShowLayer();
+					layerWaiting = !Status::gameDevice;
+				}
 			}
 		} else if (!IsWindow(game)) {
 			game = nullptr;
+			CloseLayer();
 		}
 		// The splash stays until its bar has filled up.
 		if (splash && windowAt && Status::Uptime() - windowAt > FinishSeconds) {
@@ -1524,6 +1561,39 @@ namespace
 			if (window && !stayHidden) {
 				ShowWindow(window, presenting ? SW_HIDE : SW_SHOWNA);
 			}
+			if (presenting) {
+				// The first frames may not be on screen yet when they reach the hook.
+				layerUntil = Status::Uptime() + 0.3;
+				layerUntilFrame = Frame::Presents() + 3;
+			} else if (window && game) {
+				ShowLayer();
+			}
+		}
+		// The layer waits for the game's device (layer.cpp).
+		if (layerWaiting && Status::gameDevice) {
+			layerWaiting = false;
+			if (!presenting && window && game) {
+				ShowLayer();
+			}
+		}
+		// The layer stays while the frames can't show the status: route not known yet, or a wrapper presents another image.
+		const bool framesShow = Frame::FramesShowStatus();
+		if (presenting && layerShown && framesShow && Status::Uptime() >= layerUntil && Frame::Presents() >= layerUntilFrame) {
+			CloseLayer();
+		}
+		static bool layerReopened = false;
+		if (presenting && !layerShown && !framesShow && !layerReopened && !layerWaiting && window && game && Frame::Presents() > 0) {
+			layerReopened = true;
+			ShowLayer();
+			if (layerShown) {
+				logger::info("[{:6.1f} s] Status shown in the layer over the game window, the frames don't show it", Status::Uptime());
+			}
+		}
+		if (const bool holds = layerShown && presenting && !framesShow; holds != Status::layerHoldsStatus) {
+			Status::layerHoldsStatus = holds;
+			if (holds) {
+				logger::info("[{:6.1f} s] Status kept in the layer over the game window, frames left alone", Status::Uptime());
+			}
 		}
 		if (splash && changed) {
 			InvalidateRect(splash, nullptr, FALSE);
@@ -1532,11 +1602,17 @@ namespace
 			if (changed || !EqualRect(&now, &gameRect)) {
 				gameRect = now;
 				PublishFrame();
+				if (layerShown) {
+					ShowLayer();
+				}
 			}
 		} else if (window && (changed || !EqualRect(&now, &gameRect))) {
 			gameRect = now;
 			Layout();
 			InvalidateRect(window, nullptr, FALSE);
+			if (layerShown) {
+				ShowLayer();
+			}
 		}
 	}
 
@@ -1630,6 +1706,7 @@ namespace
 				hookedSplash = splash;
 			}
 		}
+		Layer::Prepare();
 		// With a timer proc, so ticks go on inside any modal loop of the thread.
 		timer = SetTimer(nullptr, 0, TickMs, [](HWND, UINT, UINT_PTR, DWORD) { Tick(); });
 
@@ -1637,6 +1714,7 @@ namespace
 		while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
 			DispatchMessageW(&msg);
 		}
+		Layer::Close();
 		DeleteObject(headFont);
 		DeleteObject(detailFont);
 		if (logo) {

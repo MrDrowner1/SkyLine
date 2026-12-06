@@ -6,7 +6,7 @@ configure_file(cmake/Version.h.in ${CMAKE_CURRENT_BINARY_DIR}/include/Version.h 
 set(CMAKE_MSVC_RUNTIME_LIBRARY MultiThreaded)
 find_package(CommonLibSSE CONFIG REQUIRED)
 find_package(spdlog CONFIG REQUIRED)
-add_library(${PROJECT_NAME} SHARED src/main.cpp src/overlay.cpp src/sampler.cpp src/frame.cpp src/loadscreen.cpp)
+add_library(${PROJECT_NAME} SHARED src/main.cpp src/overlay.cpp src/sampler.cpp src/frame.cpp src/loadscreen.cpp src/layer.cpp)
 set_target_properties(${PROJECT_NAME} PROPERTIES OUTPUT_NAME "!SkyLine")
 target_compile_features(${PROJECT_NAME} PRIVATE cxx_std_23)
 target_compile_definitions(${PROJECT_NAME} PRIVATE SKYRIM_AE SKYRIM_SUPPORT_AE)

@@ -22,6 +22,7 @@ namespace
 	std::atomic<bool>          loadMode = false;  // after startup, loading screens only
 	std::atomic<bool>          loadShown = false;
 	std::atomic<std::int64_t>  lastPresentMs = 0;
+	std::atomic<std::uint32_t> presentCount = 0;
 
 	// Startup, or after it while a loading screen is shown, so the bar is gone from the first frame after it closes.
 	bool Showing() { return !loadMode || (loadShown && LoadScreen::Active()); }
@@ -36,6 +37,7 @@ namespace
 		Inner,    // DXGI's Present hooked
 	};
 	Route                  route = Route::Unknown;  // render thread only
+	std::atomic<bool>      framesShowStatus = false;  // set on the render thread, read by the overlay thread
 	std::atomic<void**>    innerSlot = nullptr;     // set by the lookup thread
 	std::atomic<bool>      innerLookupDone = false;
 	Present_t              innerPresent = nullptr;
@@ -724,12 +726,14 @@ float4 ps(V i) : SV_Target
 		ID3D11Texture2D*     back = nullptr;
 		if (FAILED(a_swapChain->GetDesc(&desc)) ||
 			FAILED(a_swapChain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back)))) {
+			framesShowStatus = true;
 			return;
 		}
 		D3D11_TEXTURE2D_DESC bd{};
 		back->GetDesc(&bd);
 		back->Release();
 		if (bd.Width == desc.BufferDesc.Width && bd.Height == desc.BufferDesc.Height) {
+			framesShowStatus = true;
 			return;
 		}
 		logger::info("[{:6.1f} s] Back buffer {}x{} isn't the swapchain's {}x{}, a wrapper presents another image, looking up DXGI's Present",
@@ -764,13 +768,15 @@ float4 ps(V i) : SV_Target
 				LogSwapChain(a_swapChain);
 			}
 			lastPresentMs = static_cast<std::int64_t>(Status::Uptime() * 1000.0);
+			++presentCount;
 			if (route == Route::Unknown) {
 				CheckRoute(a_swapChain);
 			}
 			if (route == Route::Waiting && innerLookupDone) {
 				InstallInner();
 			}
-			if (route == Route::Game && Showing()) {
+			// While the layer over the window shows the status, a copy in the wrapper's buffer would show twice (upscaled) or not at all.
+			if (route == Route::Game && Showing() && !Status::layerHoldsStatus) {
 				Draw(a_swapChain, true);
 			}
 			return route == Route::Inner;
@@ -792,10 +798,14 @@ float4 ps(V i) : SV_Target
 		const auto hr = a_next(a_swapChain, a_sync, a_flags);
 		inGamePresent = false;
 		framesWithoutInner = innerReached ? 0 : framesWithoutInner + 1;
+		if (innerReached) {
+			framesShowStatus = true;
+		}
 		if (framesWithoutInner >= 3) {
 			// The slot stays hooked, it only passes through from here.
 			logger::warn("[{:6.1f} s] DXGI's Present not reached for 3 frames, status drawn into the wrapper's buffer", Status::Uptime());
 			route = Route::Game;
+			framesShowStatus = false;
 			ReleaseAll();
 			failed = false;
 			textureVersion = 0;
@@ -862,6 +872,12 @@ namespace Frame
 	}
 
 	double LastPresent() { return lastPresentMs / 1000.0; }
+
+	std::uint32_t Presents() { return presentCount; }
+
+	bool FramesShowStatus() { return framesShowStatus; }
+
+	HMODULE SystemD3D11() { return ::SystemD3D11(); }
 
 	void Publish(std::vector<std::uint32_t> a_bgra, int a_width, int a_height, const Spot& a_spot)
 	{
