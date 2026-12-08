@@ -625,7 +625,7 @@ namespace
 		for (std::filesystem::directory_iterator it(a_folder, ec), end; !ec && it != end; it.increment(ec)) {
 			const auto ext = it->path().extension().wstring();
 			std::error_code typeEc;
-			if (it->is_regular_file(typeEc) && std::ranges::any_of(std::initializer_list{ L".jpg", L".jpeg", L".png", L".bmp" },
+			if (it->is_regular_file(typeEc) && std::ranges::any_of(std::initializer_list{ L".jpg", L".jpeg", L".png", L".bmp", L".dds" },
 													[&](const wchar_t* a_ext) { return _wcsicmp(ext.c_str(), a_ext) == 0; })) {
 				images.push_back(it->path());
 			}
@@ -680,7 +680,7 @@ namespace
 			if (std::error_code ec; std::filesystem::is_directory(s.splashImage, ec)) {
 				s.splashImage = RandomImage(s.splashImage);
 				if (s.splashImage.empty()) {
-					logger::warn("sSplashImage folder has no jpg, png or bmp");
+					logger::warn("sSplashImage folder has no jpg, png, bmp or dds");
 				} else {
 					logger::info("Splash image picked from folder: {}", SKSE::stl::utf16_to_utf8(s.splashImage.filename().wstring()).value_or("?"));
 				}

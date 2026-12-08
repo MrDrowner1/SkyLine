@@ -528,7 +528,7 @@ namespace
 		return { cx, cx * 5 / 8 };
 	}
 
-	// The pixels of any format WIC decodes (jpg, png, bmp...) as premultiplied 32-bit BGRA.
+	// The pixels of any format WIC decodes (jpg, png, bmp, dds...) as premultiplied 32-bit BGRA.
 	HRESULT DecodeFile(const std::filesystem::path& a_path, std::vector<std::uint32_t>& src, UINT& w, UINT& h)
 	{
 		IWICImagingFactory*    factory = nullptr;
