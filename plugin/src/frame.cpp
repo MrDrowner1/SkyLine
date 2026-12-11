@@ -680,34 +680,42 @@ float4 ps(V i) : SV_Target
 		TAIL_CALL return innerPresent(a_swapChain, a_sync, a_flags);
 	}
 
-	// Finds Present's slot in DXGI's swapchain vtable from a throwaway swapchain made with the system d3d11.dll. It can take seconds, so it runs apart.
-	// 10-bit, since Auto HDR makes shaders on an 8-bit one's device and a CreatePixelShader hook passed those to a wrapper that crashed.
-	void LookUpInner()
+	// Present's slot in the vtable of a throwaway swapchain made with the system d3d11.dll, and whether that Present is the system dxgi.dll's own code.
+	void** ThrowawaySlot(D3D_DRIVER_TYPE a_driver, bool& a_inDxgi)
 	{
+		a_inDxgi = false;
 		const auto d3d11 = SystemD3D11();
 		const auto create = d3d11 ? reinterpret_cast<PFN_D3D11_CREATE_DEVICE_AND_SWAP_CHAIN>(GetProcAddress(d3d11, "D3D11CreateDeviceAndSwapChain")) : nullptr;
 		const auto window = CreateWindowExW(0, L"STATIC", L"", WS_POPUP, 0, 0, 8, 8, nullptr, nullptr, nullptr, nullptr);
 		IDXGISwapChain*      chain = nullptr;
 		ID3D11Device*        dummy = nullptr;
 		ID3D11DeviceContext* dummyContext = nullptr;
+		void**               slot = nullptr;
 		if (create && window) {
 			DXGI_SWAP_CHAIN_DESC desc{};
 			desc.BufferCount = 1;
 			desc.BufferDesc.Width = 8;
 			desc.BufferDesc.Height = 8;
+			// 10-bit, since Auto HDR makes shaders on an 8-bit one's device and a CreatePixelShader hook passed those to a wrapper that crashed.
 			desc.BufferDesc.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
 			desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
 			desc.OutputWindow = window;
 			desc.SampleDesc.Count = 1;
 			desc.Windowed = TRUE;
 			desc.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
-			const auto hr = create(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &desc, &chain, &dummy, nullptr, &dummyContext);
+			const auto hr = create(nullptr, a_driver, nullptr, 0, nullptr, 0, D3D11_SDK_VERSION, &desc, &chain, &dummy, nullptr, &dummyContext);
 			if (FAILED(hr)) {
 				logger::warn("[{:6.1f} s] Throwaway swapchain failed {:08X}", Status::Uptime(), static_cast<std::uint32_t>(hr));
 			}
 		}
 		if (chain) {
-			innerSlot = &(*reinterpret_cast<void***>(chain))[8];
+			slot = &(*reinterpret_cast<void***>(chain))[8];
+			wchar_t system[MAX_PATH]{};
+			GetSystemDirectoryW(system, MAX_PATH);
+			const auto dxgi = GetModuleHandleW((std::filesystem::path(system) / L"dxgi.dll").c_str());
+			HMODULE    owner = nullptr;
+			a_inDxgi = dxgi && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+				static_cast<LPCWSTR>(*slot), &owner) && owner == dxgi;
 		}
 		SafeRelease(chain);
 		SafeRelease(dummyContext);
@@ -715,6 +723,24 @@ float4 ps(V i) : SV_Target
 		if (window) {
 			DestroyWindow(window);
 		}
+		return slot;
+	}
+
+	// Finds Present's slot in DXGI's own swapchain vtable. It can take seconds, so it runs apart.
+	void LookUpInner()
+	{
+		bool inDxgi = false;
+		auto slot = ThrowawaySlot(D3D_DRIVER_TYPE_HARDWARE, inDxgi);
+		// ReShade wraps the throwaway even through the system d3d11.dll, but leaves WARP devices alone, so a WARP one gives DXGI's own vtable.
+		if (slot && !inDxgi) {
+			bool warpInDxgi = false;
+			const auto warp = ThrowawaySlot(D3D_DRIVER_TYPE_WARP, warpInDxgi);
+			logger::info("[{:6.1f} s] Throwaway swapchain was wrapped, WARP one {}", Status::Uptime(), warpInDxgi ? "is DXGI's own" : "too");
+			if (warpInDxgi) {
+				slot = warp;
+			}
+		}
+		innerSlot = slot;
 		innerLookupDone = true;
 	}
 
